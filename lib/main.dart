@@ -113,6 +113,7 @@ class _DashboardState extends State<Dashboard> {
   bool busy = false;
   List<Map<String, dynamic>> messages = [];
   Timer? timer;
+  Timer? sendTimer;
   @override
   void initState() {
     super.initState();
@@ -149,6 +150,7 @@ class _DashboardState extends State<Dashboard> {
   @override
   void dispose() {
     timer?.cancel();
+    sendTimer?.cancel();
     email.dispose();
     password.dispose();
     deviceName.dispose();
@@ -352,7 +354,9 @@ class _DashboardState extends State<Dashboard> {
     try {
       final x = await platform.invokeMethod<Map>('processQueuedSms');
       if (x?['processed'] == true && mounted) {
-        setState(() => info = 'Outgoing SMS ${x?['status']}');
+        setState(
+          () => info = 'SMS handed to Android. Waiting for carrier result…',
+        );
       }
     } catch (_) {}
   }
@@ -360,14 +364,44 @@ class _DashboardState extends State<Dashboard> {
   Future<void> _send() async {
     await _run(() async {
       if (gatewayId == null) throw Exception('Pair with a gateway first');
-      await api.call(
+      final request = await api.call(
         'POST',
         '/v1/sms/requests',
         data: {'gatewayId': gatewayId, 'to': to.text.trim(), 'body': body.text},
       );
       body.clear();
-      setState(() => info = 'SMS request queued for gateway.');
+      setState(() => info = 'Request queued. Waiting for Phone A…');
+      sendTimer?.cancel();
+      sendTimer = Timer.periodic(
+        const Duration(seconds: 4),
+        (_) => _checkRequest(request['id'] as String),
+      );
     });
+  }
+
+  Future<void> _checkRequest(String id) async {
+    try {
+      final x = await api.call('GET', '/v1/sms/requests/$id');
+      final request = x['request'] as Map<String, dynamic>;
+      final state = request['status'] as String? ?? 'queued';
+      if (!mounted) return;
+      if (state == 'submitted' || state == 'delivered' || state == 'failed') {
+        sendTimer?.cancel();
+        final message = state == 'delivered'
+            ? 'Delivered to recipient.'
+            : state == 'submitted'
+            ? 'Accepted by Android/carrier. Delivery confirmation unavailable.'
+            : 'Could not send: ${request['error'] ?? 'Android SMS error'}';
+        setState(() => info = message);
+        await _notice(
+          state == 'failed' ? 'SMS failed' : 'SMS $state',
+          message,
+          state != 'failed',
+        );
+      }
+    } catch (_) {
+      /* transient status polling is retried on the next timer tick */
+    }
   }
 
   Future<void> _run(Future<void> Function() action) async {

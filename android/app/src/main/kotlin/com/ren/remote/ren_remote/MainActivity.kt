@@ -14,6 +14,8 @@ import android.content.Context
 import android.content.IntentFilter
 import android.content.BroadcastReceiver
 import android.content.Intent
+import android.app.PendingIntent
+import android.app.Activity
 import android.util.Base64
 import org.json.JSONObject
 import java.net.HttpURLConnection
@@ -61,9 +63,13 @@ class MainActivity : FlutterActivity() {
                         val reqId = request.getString("id"); val to = request.getString("to_number"); val body = request.getString("body")
                         try {
                             if (ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) error("SMS send permission denied")
-                            getSystemService(SmsManager::class.java).sendTextMessage(to, null, body, null, null)
-                            reportSmsStatus(base, token, reqId, "submitted", null)
-                            runOnUiThread { result.success(mapOf("processed" to true, "status" to "submitted")) }
+                            val sms = getSystemService(SmsManager::class.java)
+                            val sent = PendingIntent.getBroadcast(this, reqId.hashCode(), Intent(this, SmsSendResultReceiver::class.java).setAction("com.ren.remote.SMS_SENT").putExtra("requestId",reqId), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                            val delivered = PendingIntent.getBroadcast(this, reqId.hashCode()+1, Intent(this, SmsSendResultReceiver::class.java).setAction("com.ren.remote.SMS_DELIVERED").putExtra("requestId",reqId), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                            val parts = sms.divideMessage(body)
+                            if (parts.size == 1) sms.sendTextMessage(to, null, body, sent, delivered)
+                            else sms.sendMultipartTextMessage(to, null, parts, ArrayList(parts.indices.map { i -> PendingIntent.getBroadcast(this, reqId.hashCode()+10+i, Intent(this,SmsSendResultReceiver::class.java).setAction("com.ren.remote.SMS_SENT").putExtra("requestId",reqId),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE) }), ArrayList(parts.indices.map { i -> PendingIntent.getBroadcast(this, reqId.hashCode()+100+i, Intent(this,SmsSendResultReceiver::class.java).setAction("com.ren.remote.SMS_DELIVERED").putExtra("requestId",reqId),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE) }))
+                            runOnUiThread { result.success(mapOf("processed" to true, "status" to "handed_to_android")) }
                         } catch (e: Exception) {
                             reportSmsStatus(base, token, reqId, "failed", e.message)
                             runOnUiThread { result.success(mapOf("processed" to true, "status" to "failed", "error" to e.message)) }
@@ -110,7 +116,7 @@ class MainActivity : FlutterActivity() {
         val ks=KeyStore.getInstance("AndroidKeyStore").apply { load(null) }; val key=ks.getKey("ren_device_secret",null) ?: error("Missing key")
         val cipher=Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.DECRYPT_MODE,key, GCMParameterSpec(128,iv)); return String(cipher.doFinal(ciphertext),Charsets.UTF_8)
     }
-    private fun reportSmsStatus(base:String, token:String, id:String, status:String, error:String?) {
+    internal fun reportSmsStatus(base:String, token:String, id:String, status:String, error:String?) {
         val c=URL("$base/v1/gateway/sms/$id/status").openConnection() as HttpURLConnection
         c.requestMethod="POST"; c.setRequestProperty("Authorization","Bearer $token"); c.setRequestProperty("Content-Type","application/json"); c.connectTimeout=5000; c.readTimeout=5000; c.doOutput=true
         c.outputStream.use { it.write(JSONObject().put("status",status).put("error",error ?: "").toString().toByteArray()) }; c.responseCode; c.disconnect()
