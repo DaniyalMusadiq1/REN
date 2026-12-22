@@ -38,7 +38,7 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName).setMethodCallHandler { call, result ->
             if (call.method !in setOf("requestSmsPermission", "getSubscriptions", "sendSms", "configureBackend", "getBackendConfig", "processQueuedSms")) { result.notImplemented(); return@setMethodCallHandler }
             if (call.method == "getSubscriptions") { result.success(getSubscriptions()); return@setMethodCallHandler }
-            if (call.method == "getBackendConfig") { val p = getSharedPreferences("ren_secure_config", Context.MODE_PRIVATE); result.success(mapOf("baseUrl" to p.getString("baseUrl", ""), "configured" to !p.getString("deviceToken", null).isNullOrBlank())); return@setMethodCallHandler }
+            if (call.method == "getBackendConfig") { val p = getSharedPreferences("ren_secure_config", Context.MODE_PRIVATE); val saved=p.getString("deviceToken",null); result.success(mapOf("baseUrl" to p.getString("baseUrl", ""), "configured" to !saved.isNullOrBlank(), "deviceToken" to if(saved.isNullOrBlank()) null else try{decryptSecret(saved)}catch(_:Exception){null}, "role" to p.getString("role", ""), "gatewayId" to p.getString("gatewayId", ""))); return@setMethodCallHandler }
             if (call.method == "sendSms") {
                 val to = call.argument<String>("to")?.trim(); val body = call.argument<String>("body")?.trim(); val subId = call.argument<Int>("subscriptionId")
                 if (to.isNullOrBlank() || body.isNullOrBlank()) { result.error("INVALID", "Recipient and message are required", null); return@setMethodCallHandler }
@@ -75,7 +75,8 @@ class MainActivity : FlutterActivity() {
             if (call.method == "configureBackend") {
                 val base = call.argument<String>("baseUrl")?.trim()?.trimEnd('/'); val token = call.argument<String>("deviceToken")?.trim()
                 if (base.isNullOrBlank() || token.isNullOrBlank() || !base.startsWith("https://")) { result.error("INVALID", "HTTPS API URL and device token are required", null); return@setMethodCallHandler }
-                getSharedPreferences("ren_secure_config", Context.MODE_PRIVATE).edit().putString("baseUrl", base).putString("deviceToken", encryptSecret(token)).apply()
+                val prefs=getSharedPreferences("ren_secure_config", Context.MODE_PRIVATE)
+                prefs.edit().putString("baseUrl", base).putString("deviceToken", encryptSecret(token)).putString("role",call.argument<String>("role")?:"").putString("gatewayId",call.argument<String>("gatewayId")?:prefs.getString("gatewayId", "")).apply()
                 result.success("Backend settings saved securely on this device."); return@setMethodCallHandler
             }
             if (call.method == "requestSmsPermission") {
