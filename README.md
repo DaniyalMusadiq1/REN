@@ -4,9 +4,9 @@ Flutter Android starter for a remote SIM gateway product. The repository contain
 
 ## Current status
 
-The Android app currently requests SMS permissions and checks the REN API health endpoint. It does not yet implement the SMS receiver, pairing UI, inbound SMS synchronization, outgoing request polling, or end-to-end messaging flow. Calling is not implemented; normal cellular call control is restricted, and any call feature needs carrier forwarding or a compliant VoIP integration.
+The Flutter app now has email/password device registration, pairing code entry, remote inbox polling and outgoing request submission. Android includes an incoming SMS broadcast receiver that combines multipart messages, identifies the subscription ID where Android provides it, hashes a deduplication ID, and attempts backend sync with bounded retries. While the gateway app is open, it polls queued outgoing requests and submits them through SmsManager. It does not provide durable offline retries, background queue processing after the app is closed, user-selected SIM routing for queued requests, or delivery receipts. Calling is not implemented.
 
-The PHP/MySQL API is deployed at `https://rnn.clarinzarcm.com/api/` and its health endpoint has been verified with the database connection. SMS message contents are not encrypted at rest, and additional security controls and Android gateway integration remain before production use. See `backend/php/README.md`.
+The PHP/MySQL API is deployed at `https://rnn.clarinzarcm.com/api/` and its health endpoint has been verified with the database connection. SMS message contents are not encrypted at rest. Do not use this build for sensitive SMS. Real-device two-phone carrier testing remains required. See `backend/php/README.md`.
 
 ## Build Android debug APK
 

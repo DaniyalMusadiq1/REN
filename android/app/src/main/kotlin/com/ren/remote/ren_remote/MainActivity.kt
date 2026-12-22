@@ -36,7 +36,7 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName).setMethodCallHandler { call, result ->
-            if (call.method !in setOf("requestSmsPermission", "getSubscriptions", "sendSms", "configureBackend", "getBackendConfig")) { result.notImplemented(); return@setMethodCallHandler }
+            if (call.method !in setOf("requestSmsPermission", "getSubscriptions", "sendSms", "configureBackend", "getBackendConfig", "processQueuedSms")) { result.notImplemented(); return@setMethodCallHandler }
             if (call.method == "getSubscriptions") { result.success(getSubscriptions()); return@setMethodCallHandler }
             if (call.method == "getBackendConfig") { val p = getSharedPreferences("ren_secure_config", Context.MODE_PRIVATE); result.success(mapOf("baseUrl" to p.getString("baseUrl", ""), "configured" to !p.getString("deviceToken", null).isNullOrBlank())); return@setMethodCallHandler }
             if (call.method == "sendSms") {
@@ -46,6 +46,32 @@ class MainActivity : FlutterActivity() {
                 try { val mgr = if (subId != null && subId >= 0) SmsManager.getSmsManagerForSubscriptionId(subId) else getSystemService(SmsManager::class.java); mgr.sendTextMessage(to, null, body, null, null); result.success(mapOf("status" to "submitted")) } catch (e: Exception) { result.error("SEND_FAILED", e.message, null) }
                 return@setMethodCallHandler
             }
+            if (call.method == "processQueuedSms") {
+                val p = getSharedPreferences("ren_secure_config", Context.MODE_PRIVATE)
+                val base = p.getString("baseUrl", "") ?: ""; val encrypted = p.getString("deviceToken", "") ?: ""
+                if (base.isBlank() || encrypted.isBlank()) { result.error("NOT_CONFIGURED", "Register this gateway first", null); return@setMethodCallHandler }
+                val token = try { decryptSecret(encrypted) } catch (e: Exception) { result.error("TOKEN", "Could not unlock gateway token", null); return@setMethodCallHandler }
+                executor.execute {
+                    try {
+                        val conn = URL("$base/v1/gateway/sms/next").openConnection() as HttpURLConnection
+                        conn.requestMethod = "GET"; conn.setRequestProperty("Authorization", "Bearer $token"); conn.connectTimeout = 5000; conn.readTimeout = 7000
+                        val response = conn.inputStream.bufferedReader().use { it.readText() }; conn.disconnect()
+                        val request = JSONObject(response).optJSONObject("request")
+                        if (request == null) { runOnUiThread { result.success(mapOf("processed" to false)) }; return@execute }
+                        val reqId = request.getString("id"); val to = request.getString("to_number"); val body = request.getString("body")
+                        try {
+                            if (ContextCompat.checkSelfPermission(this, Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) error("SMS send permission denied")
+                            getSystemService(SmsManager::class.java).sendTextMessage(to, null, body, null, null)
+                            reportSmsStatus(base, token, reqId, "submitted", null)
+                            runOnUiThread { result.success(mapOf("processed" to true, "status" to "submitted")) }
+                        } catch (e: Exception) {
+                            reportSmsStatus(base, token, reqId, "failed", e.message)
+                            runOnUiThread { result.success(mapOf("processed" to true, "status" to "failed", "error" to e.message)) }
+                        }
+                    } catch (e: Exception) { runOnUiThread { result.error("NETWORK", e.message, null) } }
+                }
+                return@setMethodCallHandler
+            }
             if (call.method == "configureBackend") {
                 val base = call.argument<String>("baseUrl")?.trim()?.trimEnd('/'); val token = call.argument<String>("deviceToken")?.trim()
                 if (base.isNullOrBlank() || token.isNullOrBlank() || !base.startsWith("https://")) { result.error("INVALID", "HTTPS API URL and device token are required", null); return@setMethodCallHandler }
@@ -53,12 +79,10 @@ class MainActivity : FlutterActivity() {
                 result.success("Backend settings saved securely on this device."); return@setMethodCallHandler
             }
             if (call.method == "requestSmsPermission") {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED) {
-                result.success("SMS receive permission is granted. SMS delivery still requires a configured gateway backend.")
-            } else {
-                pendingResult = result
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.SEND_SMS, Manifest.permission.READ_PHONE_STATE), requestCode)
-            }
+                val required = arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.SEND_SMS, Manifest.permission.READ_PHONE_STATE)
+                val missing = required.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || missing.isEmpty()) result.success("SMS permissions granted")
+                else { pendingResult = result; ActivityCompat.requestPermissions(this, missing.toTypedArray(), requestCode) }
             }
         }
     }
@@ -78,6 +102,17 @@ class MainActivity : FlutterActivity() {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.ENCRYPT_MODE, ks.getKey("ren_device_secret", null) as java.security.Key)
         val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
         return Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)
+    }
+
+    private fun decryptSecret(value: String): String {
+        val bytes = Base64.decode(value, Base64.NO_WRAP); val iv = bytes.copyOfRange(0,12); val ciphertext=bytes.copyOfRange(12,bytes.size)
+        val ks=KeyStore.getInstance("AndroidKeyStore").apply { load(null) }; val key=ks.getKey("ren_device_secret",null) ?: error("Missing key")
+        val cipher=Cipher.getInstance("AES/GCM/NoPadding"); cipher.init(Cipher.DECRYPT_MODE,key, GCMParameterSpec(128,iv)); return String(cipher.doFinal(ciphertext),Charsets.UTF_8)
+    }
+    private fun reportSmsStatus(base:String, token:String, id:String, status:String, error:String?) {
+        val c=URL("$base/v1/gateway/sms/$id/status").openConnection() as HttpURLConnection
+        c.requestMethod="POST"; c.setRequestProperty("Authorization","Bearer $token"); c.setRequestProperty("Content-Type","application/json"); c.connectTimeout=5000; c.readTimeout=5000; c.doOutput=true
+        c.outputStream.use { it.write(JSONObject().put("status",status).put("error",error ?: "").toString().toByteArray()) }; c.responseCode; c.disconnect()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
