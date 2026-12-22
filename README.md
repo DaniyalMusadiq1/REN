@@ -1,0 +1,31 @@
+# REN Remote SIM
+
+Flutter Android starter for a remote SIM gateway product. The repository contains the Flutter client, an Android permission bridge, and an initial Node/PostgreSQL backend scaffold.
+
+## Current status
+
+The Android app can request `RECEIVE_SMS` and `SEND_SMS` permissions with an explicit user action. This is not yet an end-to-end SMS product: the Android gateway has no SMS receiver or `SmsManager` request worker, and the backend pairing/authentication flow is incomplete. No SMS is forwarded or sent by the current build. Calling is not implemented; normal cellular call control is restricted, and any call feature needs a carrier forwarding or compliant VoIP integration.
+
+The backend's example routes are development scaffolding. Before deployment, add real identity/token validation, authorization checks for every gateway/remote relationship, TLS termination, encrypted message storage, rate limiting, FCM, and transactional request delivery. Do not expose it publicly as-is. PostgreSQL needs `pgcrypto` enabled for `gen_random_uuid()`.
+
+## Build Android debug APK
+
+Install Flutter, Android Studio/Android SDK and accept Android SDK licenses. From this folder:
+
+```powershell
+flutter pub get
+flutter build apk --debug
+```
+
+APK: `build\app\outputs\flutter-apk\app-debug.apk`.
+
+Install on an attached Android device with `flutter install` or `adb install -r build\app\outputs\flutter-apk\app-debug.apk`. Validate SMS permissions and carrier behavior on physical devices. Google Play restricts SMS permissions to eligible core use cases; distribution approval is not guaranteed.
+
+## Backend scaffold
+
+Requires Node.js and PostgreSQL. Create a database, apply `backend/migrations/001_init.sql` after enabling `pgcrypto`, copy `backend/.env.example` to `.env`, then run `npm install` and `npm start` in `backend`. Use HTTPS in deployment. The current sample pairing route assumes an authorization header but does not validate it, so keep this scaffold local until authentication and authorization are implemented.
+
+## Release signing
+
+Create a private Android keystore and configure a release signing config through local Gradle properties or environment variables. Never commit the keystore or passwords. The generated release configuration currently uses Flutter's default debug signing until a private release key is configured.
+# REN
