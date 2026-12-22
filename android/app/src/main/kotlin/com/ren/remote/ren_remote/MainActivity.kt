@@ -38,6 +38,7 @@ class MainActivity : FlutterActivity() {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName).setMethodCallHandler { call, result ->
             if (call.method !in setOf("requestSmsPermission", "getSubscriptions", "sendSms", "configureBackend", "getBackendConfig")) { result.notImplemented(); return@setMethodCallHandler }
             if (call.method == "getSubscriptions") { result.success(getSubscriptions()); return@setMethodCallHandler }
+            if (call.method == "getBackendConfig") { val p = getSharedPreferences("ren_secure_config", Context.MODE_PRIVATE); result.success(mapOf("baseUrl" to p.getString("baseUrl", ""), "configured" to !p.getString("deviceToken", null).isNullOrBlank())); return@setMethodCallHandler }
             if (call.method == "sendSms") {
                 val to = call.argument<String>("to")?.trim(); val body = call.argument<String>("body")?.trim(); val subId = call.argument<Int>("subscriptionId")
                 if (to.isNullOrBlank() || body.isNullOrBlank()) { result.error("INVALID", "Recipient and message are required", null); return@setMethodCallHandler }
@@ -51,13 +52,12 @@ class MainActivity : FlutterActivity() {
                 getSharedPreferences("ren_secure_config", Context.MODE_PRIVATE).edit().putString("baseUrl", base).putString("deviceToken", encryptSecret(token)).apply()
                 result.success("Backend settings saved securely on this device."); return@setMethodCallHandler
             }
-            if (call.method == "getBackendConfig") { val p = getSharedPreferences("ren_secure_config", Context.MODE_PRIVATE); result.success(mapOf("baseUrl" to p.getString("baseUrl", ""), "configured" to !p.getString("deviceToken", null).isNullOrBlank())); return@setMethodCallHandler }
             if (call.method == "requestSmsPermission") {
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || ContextCompat.checkSelfPermission(this, Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED) {
                 result.success("SMS receive permission is granted. SMS delivery still requires a configured gateway backend.")
             } else {
                 pendingResult = result
-                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.SEND_SMS), requestCode)
+                ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECEIVE_SMS, Manifest.permission.SEND_SMS, Manifest.permission.READ_PHONE_STATE), requestCode)
             }
             }
         }
