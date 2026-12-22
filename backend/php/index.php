@@ -7,7 +7,7 @@ header('Cache-Control: no-store');
 
 $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 $path = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
-$base = rtrim(getenv('REN_BASE_PATH') ?: '', '/');
+$base = rtrim(getenv('REN_BASE_PATH') ?: '/api', '/');
 if ($base !== '' && str_starts_with($path, $base)) $path = substr($path, strlen($base)) ?: '/';
 
 function respond(int $status, array $body): never { http_response_code($status); echo json_encode($body, JSON_UNESCAPED_SLASHES); exit; }
@@ -29,7 +29,7 @@ function auth_device(): array {
 function uuid(): string { return sprintf('%04x%04x-%04x-%04x-%04x-%04x%04x%04x', random_int(0,65535),random_int(0,65535),random_int(0,65535),random_int(0,4095)|0x4000,random_int(0,16383)|0x8000,random_int(0,65535),random_int(0,65535),random_int(0,65535)); }
 
 if ($method==='GET' && $path==='/') { header('Content-Type: text/html; charset=utf-8'); echo '<!doctype html><meta name="viewport" content="width=device-width"><title>REN Remote SIM</title><style>body{font:16px system-ui;max-width:650px;margin:12vh auto;padding:24px;color:#17244d;background:#f5f6fa}main{background:white;border-radius:18px;padding:30px}</style><main><h1>REN Remote SIM</h1><p>Backend service is online. SMS gateway pairing is not enabled until an Android gateway is connected.</p><a href="health">Service health</a></main>'; exit; }
-if ($method==='GET' && $path==='/health') respond(200,['ok'=>true,'service'=>'ren-php-api','apiReady'=>true]);
+if ($method==='GET' && $path==='/health') { try { db()->query('SELECT 1'); respond(200,['ok'=>true,'service'=>'ren-php-api','apiReady'=>true]); } catch (Throwable $e) { error_log('REN health database unavailable'); respond(503,['ok'=>false,'service'=>'ren-php-api','apiReady'=>false]); } }
 
 if ($method==='POST' && $path==='/v1/register') {
     $b=input(); $email=strtolower(trim((string)($b['email']??''))); $password=(string)($b['password']??''); $name=trim((string)($b['deviceName']??'')); $role=(string)($b['role']??'');

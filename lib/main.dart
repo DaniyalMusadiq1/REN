@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'dart:io';
+import 'dart:convert';
 
 void main() => runApp(const RenApp());
 
@@ -16,7 +18,19 @@ class RenApp extends StatelessWidget {
 class Dashboard extends StatefulWidget { const Dashboard({super.key}); @override State<Dashboard> createState() => _DashboardState(); }
 class _DashboardState extends State<Dashboard> {
   static const channel = MethodChannel('com.ren.remote/sms');
-  String mode = 'Gateway'; String status = 'Not connected'; String smsInfo = 'SMS access has not been requested.';
+  static const apiBase = String.fromEnvironment('REN_API_BASE', defaultValue: 'https://rnn.clarinzarcm.com/api');
+  String mode = 'Gateway'; String status = 'Checking backend…'; String smsInfo = 'SMS access has not been requested.';
+  @override void initState() { super.initState(); checkBackend(); }
+  Future<void> checkBackend() async {
+    try {
+      final client = HttpClient()..connectionTimeout = const Duration(seconds: 6);
+      final request = await client.getUrl(Uri.parse('$apiBase/health'));
+      final response = await request.close().timeout(const Duration(seconds: 8));
+      final body = await response.transform(utf8.decoder).join(); client.close();
+      final payload = jsonDecode(body);
+      if (mounted) setState(() => status = response.statusCode == 200 && payload is Map && payload['ok'] == true ? 'Backend online · SMS gateway not connected' : 'Backend unavailable');
+    } catch (_) { if (mounted) setState(() => status = 'Backend unavailable'); }
+  }
   Future<void> requestSms() async {
     try { final result = await channel.invokeMethod<String>('requestSmsPermission'); setState(() => smsInfo = result ?? 'Permission flow completed.'); }
     on PlatformException catch (e) { setState(() => smsInfo = e.message ?? 'Unable to request SMS permission.'); }
@@ -31,7 +45,7 @@ class _DashboardState extends State<Dashboard> {
       Card(color: const Color(0xff17244d), child: Padding(padding: const EdgeInsets.all(20), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [const Icon(Icons.shield_outlined, color: Colors.white70), const SizedBox(width: 8), const Text('DEVICE MODE', style: TextStyle(color: Colors.white70, letterSpacing: 1.1)), const Spacer(), DropdownButton<String>(value: mode, dropdownColor: const Color(0xff17244d), style: const TextStyle(color: Colors.white), underline: const SizedBox(), items: const [DropdownMenuItem(value: 'Gateway', child: Text('Gateway')), DropdownMenuItem(value: 'Remote', child: Text('Remote'))], onChanged: (v) => setState(() => mode = v!))]),
         const SizedBox(height: 10), Text(mode == 'Gateway' ? 'Your SIM stays on this phone' : 'Connect to an authorized gateway', style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w600)),
-        const SizedBox(height: 16), Row(children: [const Icon(Icons.circle, size: 10, color: Color(0xffffbd59)), const SizedBox(width: 8), Text(status, style: const TextStyle(color: Colors.white70))]),
+        const SizedBox(height: 16), Row(children: [const Icon(Icons.circle, size: 10, color: Color(0xffffbd59)), const SizedBox(width: 8), Expanded(child: Text(status, style: const TextStyle(color: Colors.white70)))]),
       ]))),
       const SizedBox(height: 14),
       Row(children: [Expanded(child: _tile(Icons.sim_card_outlined, 'SIM status', 'Check on device')), const SizedBox(width: 12), Expanded(child: _tile(Icons.devices_outlined, 'Devices', 'No devices paired'))]),
