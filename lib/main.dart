@@ -110,6 +110,8 @@ class _DashboardState extends State<Dashboard> {
       info = 'Register a device to start.';
   String? deviceId, gatewayId;
   String? pairingCode;
+  bool gatewayOnline = false;
+  List<Map<String, dynamic>> pairedDevices = [];
   bool busy = false;
   List<Map<String, dynamic>> messages = [];
   Timer? timer;
@@ -131,16 +133,21 @@ class _DashboardState extends State<Dashboard> {
         mode = saved?['role'] == 'gateway' ? 'Gateway' : 'Remote';
         gatewayId = saved?['gatewayId'] as String?;
         if (mode == 'Gateway') {
-          timer = Timer.periodic(
-            const Duration(seconds: 5),
-            (_) => _processQueue(),
-          );
+          await _refreshPairingCode();
+          await _loadDevices();
+          await _heartbeat();
+          timer = Timer.periodic(const Duration(seconds: 5), (_) {
+            _heartbeat();
+            _processQueue();
+            _loadDevices();
+          });
         } else if (gatewayId != null && gatewayId!.isNotEmpty) {
-          timer = Timer.periodic(
-            const Duration(seconds: 8),
-            (_) => _loadMessages(),
-          );
+          timer = Timer.periodic(const Duration(seconds: 8), (_) {
+            _loadMessages();
+            _checkGateway();
+          });
           await _loadMessages();
+          await _checkGateway();
         }
         if (mounted) setState(() => info = 'Signed in on this device.');
       }
@@ -204,10 +211,12 @@ class _DashboardState extends State<Dashboard> {
               'Gateway registered. Pair code: ${p['code']} (expires in 5 minutes).',
         );
         timer?.cancel();
-        timer = Timer.periodic(
-          const Duration(seconds: 5),
-          (_) => _processQueue(),
-        );
+        timer = Timer.periodic(const Duration(seconds: 5), (_) {
+          _heartbeat();
+          _processQueue();
+          _loadDevices();
+        });
+        await _loadDevices();
         await _showPairingQr();
       } else {
         setState(
@@ -221,6 +230,46 @@ class _DashboardState extends State<Dashboard> {
   Future<void> _permissions() async {
     final res = await platform.invokeMethod<String>('requestSmsPermission');
     setState(() => info = res ?? 'Permission flow completed.');
+  }
+
+  Future<void> _refreshPairingCode() async {
+    if (api.token == null) return;
+    final p = await api.call('POST', '/v1/pairings');
+    if (mounted) setState(() => pairingCode = p['code'] as String?);
+  }
+
+  Future<void> _loadDevices() async {
+    if (api.token == null || mode != 'Gateway') return;
+    try {
+      final x = await api.call('GET', '/v1/devices');
+      if (mounted) {
+        setState(
+          () => pairedDevices = List<Map<String, dynamic>>.from(
+            x['devices'] ?? [],
+          ),
+        );
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _heartbeat() async {
+    if (api.token == null || mode != 'Gateway') return;
+    try {
+      await api.call('POST', '/v1/gateway/heartbeat', data: {});
+      if (mounted) setState(() => status = 'Gateway online');
+    } catch (_) {
+      if (mounted) setState(() => status = 'Backend unavailable');
+    }
+  }
+
+  Future<void> _checkGateway() async {
+    if (api.token == null || gatewayId == null) return;
+    try {
+      final x = await api.call('GET', '/v1/gateways/$gatewayId/status');
+      if (mounted) setState(() => gatewayOnline = x['online'] == true);
+    } catch (_) {
+      if (mounted) setState(() => gatewayOnline = false);
+    }
   }
 
   Future<void> _pair() async {
@@ -254,12 +303,12 @@ class _DashboardState extends State<Dashboard> {
       context: context,
       builder: (context) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        title: const Text('Pair your remote phone'),
+        title: const Text('Connect your other phone'),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             const Text(
-              'On Phone B, choose Remote and scan this one-time code.',
+              'On your other phone, open REN and choose Use another phone’s SIM, then scan this code.',
             ),
             const SizedBox(height: 18),
             Container(
@@ -304,7 +353,7 @@ class _DashboardState extends State<Dashboard> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
-        title: const Text('Scan gateway QR code'),
+        title: const Text('Connect to your SIM phone'),
         content: SizedBox(
           width: 300,
           height: 340,
@@ -409,7 +458,15 @@ class _DashboardState extends State<Dashboard> {
     setState(() => busy = true);
     try {
       await action();
-      if (mounted) await _notice('Done', info, true);
+      if (mounted &&
+          mode == 'Remote' &&
+          info.startsWith('Remote device registered')) {
+        await _notice(
+          'One last step',
+          'Now scan the QR code shown on your SIM phone.',
+          true,
+        );
+      }
     } catch (e) {
       if (mounted) {
         setState(() => info = 'Error: $e');
@@ -452,271 +509,607 @@ class _DashboardState extends State<Dashboard> {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(
-      title: const Text('REN · Remote SIM'),
+      title: const Text('REN'),
       actions: [
-        IconButton(onPressed: _health, icon: const Icon(Icons.refresh)),
+        IconButton(
+          onPressed: _refresh,
+          icon: const Icon(Icons.refresh),
+          tooltip: 'Refresh status',
+        ),
       ],
     ),
-    body: ListView(
-      padding: const EdgeInsets.all(18),
-      children: [
-        Card(
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(22),
+    body: api.token == null ? _setupView() : _homeView(),
+  );
+
+  Future<void> _refresh() async {
+    await _health();
+    if (api.token == null) return;
+    if (mode == 'Gateway') {
+      await _heartbeat();
+      await _loadDevices();
+      await _processQueue();
+    } else {
+      await _checkGateway();
+      await _loadMessages();
+    }
+  }
+
+  Widget _statusCard(
+    String title,
+    String detail,
+    bool online,
+    IconData icon,
+  ) => Card(
+    elevation: 0,
+    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+    child: Padding(
+      padding: const EdgeInsets.all(16),
+      child: Row(
+        children: [
+          CircleAvatar(
+            backgroundColor: online
+                ? const Color(0xffe3f7ef)
+                : const Color(0xfffff2df),
+            child: Icon(
+              icon,
+              color: online ? const Color(0xff168a64) : const Color(0xffb36b00),
+            ),
           ),
-          color: const Color(0xff17244d),
-          child: Padding(
-            padding: const EdgeInsets.all(18),
+          const SizedBox(width: 12),
+          Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  mode == 'Gateway' ? 'SIM Gateway' : 'Remote Phone',
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 20,
-                    fontWeight: FontWeight.bold,
-                  ),
+                  title,
+                  style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Icon(
-                      status == 'Backend online'
-                          ? Icons.check_circle
-                          : Icons.circle,
-                      size: 15,
-                      color: status == 'Backend online'
-                          ? const Color(0xff6ee7b7)
-                          : const Color(0xffffbd59),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        status,
-                        style: const TextStyle(color: Colors.white70),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 12),
-                const SizedBox(height: 12),
-                SegmentedButton<String>(
-                  segments: const [
-                    ButtonSegment(
-                      value: 'Gateway',
-                      label: Text('Gateway'),
-                      icon: Icon(Icons.sim_card),
-                    ),
-                    ButtonSegment(
-                      value: 'Remote',
-                      label: Text('Remote'),
-                      icon: Icon(Icons.phone_android),
-                    ),
-                  ],
-                  selected: {mode},
-                  onSelectionChanged: (v) => setState(() => mode = v.first),
-                  style: const ButtonStyle(
-                    foregroundColor: WidgetStatePropertyAll(Colors.white),
-                  ),
-                ),
+                const SizedBox(height: 3),
+                Text(detail, style: const TextStyle(color: Colors.blueGrey)),
               ],
             ),
           ),
-        ),
-        const SizedBox(height: 18),
-        Text(
-          'Device setup',
-          style: Theme.of(
-            context,
-          ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
-        ),
-        const SizedBox(height: 6),
-        const Text(
-          'Use the same REN account on both phones, then pair with a short lived code.',
-          style: TextStyle(color: Colors.blueGrey),
-        ),
-        const SizedBox(height: 14),
-        TextField(
-          controller: email,
-          decoration: const InputDecoration(
-            labelText: 'REN email',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        const SizedBox(height: 10),
-        TextField(
-          controller: password,
-          obscureText: true,
-          decoration: const InputDecoration(
-            labelText: 'Password (12+ characters)',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        const SizedBox(height: 10),
-        TextField(
-          controller: deviceName,
-          decoration: const InputDecoration(
-            labelText: 'Device name',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        const SizedBox(height: 10),
-        FilledButton(
-          onPressed: busy ? null : _register,
-          child: busy
-              ? const SizedBox(
-                  width: 18,
-                  height: 18,
-                  child: CircularProgressIndicator(
-                    strokeWidth: 2,
-                    color: Colors.white,
-                  ),
-                )
-              : Text('Register this ${mode.toLowerCase()}'),
-        ),
-        if (mode == 'Remote') ...[
-          const SizedBox(height: 10),
-          TextField(
-            controller: pairCode,
-            decoration: const InputDecoration(
-              labelText: 'Gateway pairing code',
-              border: OutlineInputBorder(),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: online ? const Color(0xffe3f7ef) : const Color(0xfffff2df),
+              borderRadius: BorderRadius.circular(20),
             ),
-          ),
-          FilledButton.tonal(
-            onPressed: busy ? null : _pair,
-            child: const Text('Pair with gateway'),
-          ),
-          OutlinedButton.icon(
-            onPressed: _scanPairingQr,
-            icon: const Icon(Icons.qr_code_scanner),
-            label: const Text('Scan gateway QR code'),
+            child: Text(
+              online ? 'Online' : 'Offline',
+              style: TextStyle(
+                color: online
+                    ? const Color(0xff168a64)
+                    : const Color(0xffa65e00),
+                fontWeight: FontWeight.w600,
+                fontSize: 12,
+              ),
+            ),
           ),
         ],
-        const SizedBox(height: 12),
-        Card(
-          elevation: 0,
-          child: Padding(
-            padding: const EdgeInsets.all(13),
-            child: Row(
-              children: [
-                Icon(
-                  info.startsWith('Error:')
-                      ? Icons.error_outline
-                      : Icons.info_outline,
-                  color: info.startsWith('Error:')
-                      ? Theme.of(context).colorScheme.error
-                      : Theme.of(context).colorScheme.primary,
-                ),
-                const SizedBox(width: 9),
-                Expanded(child: Text(info)),
-              ],
+      ),
+    ),
+  );
+
+  Widget _roleChoice(
+    String value,
+    IconData icon,
+    String title,
+    String detail,
+  ) => Card(
+    elevation: 0,
+    color: mode == value ? const Color(0xffedf1ff) : Colors.white,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(18),
+      side: BorderSide(
+        color: mode == value
+            ? const Color(0xff4967e8)
+            : const Color(0xffe2e6f0),
+        width: mode == value ? 1.5 : 1,
+      ),
+    ),
+    child: InkWell(
+      borderRadius: BorderRadius.circular(18),
+      onTap: () => setState(() => mode = value),
+      child: Padding(
+        padding: const EdgeInsets.all(15),
+        child: Row(
+          children: [
+            CircleAvatar(
+              backgroundColor: mode == value
+                  ? const Color(0xffdce5ff)
+                  : const Color(0xfff1f3f8),
+              child: Icon(icon, color: const Color(0xff4967e8)),
             ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 15,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    detail,
+                    style: const TextStyle(
+                      color: Colors.blueGrey,
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Icon(
+              mode == value ? Icons.check_circle : Icons.circle_outlined,
+              color: mode == value ? const Color(0xff4967e8) : Colors.blueGrey,
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+
+  Widget _setupView() => ListView(
+    padding: const EdgeInsets.all(20),
+    children: [
+      Container(
+        padding: const EdgeInsets.all(22),
+        decoration: BoxDecoration(
+          gradient: const LinearGradient(
+            colors: [Color(0xff182657), Color(0xff3c56b8)],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+          borderRadius: BorderRadius.circular(24),
+        ),
+        child: const Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.cell_tower_rounded, color: Color(0xffb9c8ff), size: 30),
+            SizedBox(height: 14),
+            Text(
+              'Your messages, together',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 24,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            SizedBox(height: 6),
+            Text(
+              'Read and send texts from your other phone.',
+              style: TextStyle(color: Colors.white70),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 18),
+      _statusCard(
+        'REN service',
+        status,
+        status == 'Backend online',
+        Icons.cloud_done_outlined,
+      ),
+      const SizedBox(height: 14),
+      const Text(
+        'What would you like to do?',
+        style: TextStyle(fontWeight: FontWeight.w700, fontSize: 17),
+      ),
+      const SizedBox(height: 9),
+      _roleChoice(
+        'Gateway',
+        Icons.sim_card_rounded,
+        'This phone has the SIM',
+        'Receive texts here and share this SIM with your other phone.',
+      ),
+      const SizedBox(height: 9),
+      _roleChoice(
+        'Remote',
+        Icons.phone_android_rounded,
+        'Use another phone’s SIM',
+        'Read and send texts here using the SIM in your other phone.',
+      ),
+      const SizedBox(height: 12),
+      Text(
+        mode == 'Gateway'
+            ? 'You’re setting up the phone with the SIM card.'
+            : 'You’re setting up the phone you want to use for texting.',
+        style: const TextStyle(color: Colors.blueGrey),
+      ),
+      const SizedBox(height: 16),
+      TextField(
+        controller: email,
+        keyboardType: TextInputType.emailAddress,
+        autocorrect: false,
+        decoration: const InputDecoration(
+          labelText: 'Your email',
+          prefixIcon: Icon(Icons.mail_outline),
+        ),
+      ),
+      const SizedBox(height: 10),
+      TextField(
+        controller: password,
+        obscureText: true,
+        decoration: const InputDecoration(
+          labelText: 'Password',
+          helperText: 'Use the same email and password on both phones.',
+          prefixIcon: Icon(Icons.lock_outline),
+        ),
+      ),
+      const SizedBox(height: 10),
+      TextField(
+        controller: deviceName,
+        decoration: const InputDecoration(
+          labelText: 'Give this phone a name',
+          prefixIcon: Icon(Icons.phone_android),
+        ),
+      ),
+      const SizedBox(height: 14),
+      FilledButton(
+        onPressed: busy ? null : _register,
+        style: FilledButton.styleFrom(
+          padding: const EdgeInsets.symmetric(vertical: 15),
+        ),
+        child: busy
+            ? const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: Colors.white,
+                ),
+              )
+            : Text(mode == 'Gateway' ? 'Set up this phone' : 'Continue'),
+      ),
+      if (mode == 'Remote') ...[
+        const SizedBox(height: 14),
+        const Center(child: Text('Already have a gateway code?')),
+        TextField(
+          controller: pairCode,
+          textCapitalization: TextCapitalization.characters,
+          decoration: const InputDecoration(
+            labelText: 'Code from your SIM phone',
+            prefixIcon: Icon(Icons.key),
           ),
         ),
-        if (mode == 'Gateway')
-          Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              if (pairingCode != null)
-                OutlinedButton.icon(
-                  onPressed: _showPairingQr,
-                  icon: const Icon(Icons.qr_code_2),
-                  label: const Text('Show pairing QR code'),
-                ),
-              FilledButton.tonal(
-                onPressed: _processQueue,
-                child: const Text('Check queued SMS requests'),
+        FilledButton.tonal(
+          onPressed: busy ? null : _pair,
+          child: const Text('Pair with code'),
+        ),
+        OutlinedButton.icon(
+          onPressed: _scanPairingQr,
+          icon: const Icon(Icons.qr_code_scanner),
+          label: const Text('Scan QR code'),
+        ),
+      ],
+      const SizedBox(height: 12),
+      Text(
+        info,
+        textAlign: TextAlign.center,
+        style: const TextStyle(color: Colors.blueGrey),
+      ),
+    ],
+  );
+
+  Widget _homeView() => RefreshIndicator(
+    onRefresh: _refresh,
+    child: ListView(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 28),
+      children: [
+        Text(
+          mode == 'Gateway' ? 'SIM phone' : 'Messages',
+          style: Theme.of(
+            context,
+          ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 4),
+        Text(
+          mode == 'Gateway'
+              ? 'This phone is ready to receive and send texts.'
+              : 'Texts from your SIM phone appear here.',
+          style: const TextStyle(color: Colors.blueGrey),
+        ),
+        const SizedBox(height: 14),
+        if (mode == 'Gateway') ...[
+          _statusCard(
+            'SIM Gateway',
+            status,
+            status == 'Gateway online',
+            Icons.sim_card,
+          ),
+          Card(
+            elevation: 0,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Connect your other phone',
+                    style: TextStyle(fontWeight: FontWeight.bold, fontSize: 17),
+                  ),
+                  const SizedBox(height: 5),
+                  const Text(
+                    'On your other phone, choose Use another phone’s SIM and scan this code.',
+                    style: TextStyle(color: Colors.blueGrey),
+                  ),
+                  const SizedBox(height: 10),
+                  if (pairingCode != null)
+                    Center(
+                      child: Container(
+                        padding: const EdgeInsets.all(10),
+                        color: Colors.white,
+                        child: QrImageView(
+                          data: 'RENPAIR:$pairingCode',
+                          size: 190,
+                          backgroundColor: Colors.white,
+                        ),
+                      ),
+                    ),
+                  if (pairingCode != null)
+                    Center(
+                      child: SelectableText(
+                        pairingCode!,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 3,
+                          fontSize: 18,
+                        ),
+                      ),
+                    ),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed: _showPairingQr,
+                    icon: const Icon(Icons.fullscreen),
+                    label: const Text('Make QR code bigger'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () async {
+                      await _run(_refreshPairingCode);
+                    },
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Create new code'),
+                  ),
+                ],
               ),
-            ],
-          ),
-        if (mode == 'Remote') ...[
-          const SizedBox(height: 14),
-          TextField(
-            controller: to,
-            keyboardType: TextInputType.phone,
-            decoration: const InputDecoration(
-              labelText: 'Recipient number',
-              border: OutlineInputBorder(),
             ),
           ),
-          const SizedBox(height: 8),
-          TextField(
-            controller: body,
-            maxLines: 3,
-            decoration: const InputDecoration(
-              labelText: 'Message',
-              border: OutlineInputBorder(),
+          Card(
+            elevation: 0,
+            child: ExpansionTile(
+              title: Text(
+                'Other phones (${pairedDevices.length})',
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              leading: const Icon(Icons.devices),
+              children: pairedDevices.isEmpty
+                  ? [const ListTile(title: Text('No remote phones paired yet'))]
+                  : pairedDevices
+                        .map(
+                          (d) => ListTile(
+                            leading: const Icon(Icons.phone_android),
+                            title: Text('${d['name'] ?? 'Remote phone'}'),
+                            subtitle: Text(
+                              'Last active ${d['last_seen_at'] ?? 'unknown'}',
+                            ),
+                          ),
+                        )
+                        .toList(),
             ),
-          ),
-          FilledButton.icon(
-            onPressed: busy ? null : _send,
-            icon: const Icon(Icons.send),
-            label: const Text('Send through gateway'),
           ),
           const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  'SMS inbox',
-                  style: Theme.of(
-                    context,
-                  ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.bold),
-                ),
-              ),
-              IconButton(
-                onPressed: _loadMessages,
-                tooltip: 'Refresh inbox',
-                icon: const Icon(Icons.refresh),
-              ),
-            ],
+          FilledButton.tonal(
+            onPressed: _processQueue,
+            child: const Text('Check for new messages'),
           ),
-          if (messages.isEmpty)
+        ],
+        if (mode == 'Remote') ...[
+          _statusCard(
+            'Your SIM phone',
+            gatewayId == null
+                ? 'Pair a gateway to connect'
+                : gatewayOnline
+                ? 'Connected and reachable'
+                : 'No recent gateway heartbeat',
+            gatewayOnline,
+            Icons.cell_tower,
+          ),
+          if (gatewayId == null)
             Card(
               elevation: 0,
               child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: 25,
-                  horizontal: 18,
-                ),
+                padding: const EdgeInsets.all(16),
                 child: Column(
                   children: [
-                    Icon(
-                      Icons.mark_email_unread_outlined,
-                      size: 34,
-                      color: Theme.of(context).colorScheme.primary,
+                    const Text('Connect to the phone that has your SIM card.'),
+                    TextField(
+                      controller: pairCode,
+                      textCapitalization: TextCapitalization.characters,
+                      decoration: const InputDecoration(
+                        labelText: 'Code from your SIM phone',
+                      ),
                     ),
-                    const SizedBox(height: 8),
-                    const Text('No messages yet'),
-                    const Text(
-                      'New gateway messages will appear here.',
-                      style: TextStyle(color: Colors.blueGrey),
+                    FilledButton.tonal(
+                      onPressed: _pair,
+                      child: const Text('Pair'),
+                    ),
+                    TextButton.icon(
+                      onPressed: _scanPairingQr,
+                      icon: const Icon(Icons.qr_code_scanner),
+                      label: const Text('Scan QR code from SIM phone'),
                     ),
                   ],
                 ),
               ),
             )
-          else
-            ...messages.map(
-              (m) => Card(
-                child: ListTile(
-                  title: Text('${m['from_number'] ?? 'Unknown'}'),
-                  subtitle: Text(
-                    '${m['body'] ?? ''}\n${m['received_at'] ?? ''}',
-                  ),
+          else ...[
+            Card(
+              elevation: 0,
+              child: Padding(
+                padding: const EdgeInsets.all(15),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Write a message',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 17,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: to,
+                      keyboardType: TextInputType.phone,
+                      decoration: const InputDecoration(
+                        labelText: 'To',
+                        prefixIcon: Icon(Icons.person_outline),
+                      ),
+                    ),
+                    const SizedBox(height: 9),
+                    TextField(
+                      controller: body,
+                      maxLines: 3,
+                      decoration: const InputDecoration(
+                        labelText: 'Your message',
+                        alignLabelWithHint: true,
+                      ),
+                    ),
+                    const SizedBox(height: 9),
+                    SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: busy ? null : _send,
+                        icon: const Icon(Icons.send_rounded),
+                        label: const Text('Send message'),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Messages',
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  onPressed: _loadMessages,
+                  icon: const Icon(Icons.refresh),
+                  tooltip: 'Refresh',
+                ),
+              ],
+            ),
+            if (messages.isEmpty)
+              Card(
+                elevation: 0,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 26),
+                  child: Column(
+                    children: [
+                      Icon(
+                        Icons.forum_outlined,
+                        size: 34,
+                        color: Theme.of(context).colorScheme.primary,
+                      ),
+                      const SizedBox(height: 8),
+                      const Text('No messages yet'),
+                      const Text(
+                        'Texts to your SIM phone will appear here.',
+                        style: TextStyle(color: Colors.blueGrey),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else
+              ..._conversationTiles(),
+          ],
         ],
-        const SizedBox(height: 12),
-        const Text(
-          'SMS sync requires this app to remain available on the gateway. Carrier delivery receipts and background recovery vary by Android version and device.',
-          style: TextStyle(fontSize: 12, color: Colors.blueGrey),
+        const SizedBox(height: 14),
+        Card(
+          elevation: 0,
+          color: const Color(0xffeef1f8),
+          child: const Padding(
+            padding: EdgeInsets.all(13),
+            child: Text(
+              'Keep REN open on the phone with your SIM so messages can sync and send.',
+              style: TextStyle(fontSize: 12, color: Colors.blueGrey),
+            ),
+          ),
         ),
       ],
     ),
   );
+
+  List<Widget> _conversationTiles() {
+    final groups = <String, List<Map<String, dynamic>>>{};
+    for (final message in messages) {
+      final sender = '${message['from_number'] ?? 'Unknown'}';
+      groups.putIfAbsent(sender, () => <Map<String, dynamic>>[]).add(message);
+    }
+    return groups.entries.map((entry) {
+      final latest = entry.value.first;
+      return Card(
+        elevation: 0,
+        child: ExpansionTile(
+          leading: CircleAvatar(
+            child: Text(entry.key.isEmpty ? '?' : entry.key[0]),
+          ),
+          title: Text(
+            entry.key,
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+          subtitle: Text(
+            '${latest['body'] ?? ''}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          trailing: Text(
+            '${entry.value.length}',
+            style: const TextStyle(color: Colors.blueGrey),
+          ),
+          children: entry.value.reversed
+              .map(
+                (message) => Align(
+                  alignment: Alignment.centerLeft,
+                  child: Container(
+                    margin: const EdgeInsets.fromLTRB(14, 4, 40, 10),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xffedf1ff),
+                      borderRadius: BorderRadius.circular(16),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('${message['body'] ?? ''}'),
+                        const SizedBox(height: 4),
+                        Text(
+                          '${message['received_at'] ?? ''}',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            color: Colors.blueGrey,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              )
+              .toList(),
+        ),
+      );
+    }).toList();
+  }
 }
