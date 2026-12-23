@@ -8,6 +8,12 @@ void main() {
     expect(find.text('REN'), findsOneWidget);
     expect(find.text('This phone has the SIM'), findsOneWidget);
     expect(find.text('Use another phone’s SIM'), findsOneWidget);
-    expect(find.text('Your email'), findsOneWidget);
+    await tester.ensureVisible(find.text('Use another phone’s SIM'));
+    await tester.tap(find.text('Use another phone’s SIM'));
+    await tester.pump();
+    expect(
+      find.text('You’re setting up the phone you want to use for texting.'),
+      findsOneWidget,
+    );
   });
 }
